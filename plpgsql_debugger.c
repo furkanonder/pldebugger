@@ -320,6 +320,19 @@ plpgsql_send_vars(ErrorContextCallback *frame)
 
 					isArg = varIsArgument(estate, dbg_info->func, i, &name);
 
+#if (PG_VERSION_NUM >= 150000) && !defined(INCLUDE_PACKAGE_SUPPORT)
+					/* PL/pgSQL sets a trigger variable such as tg_op on the first read. Read it now to show its value. */
+					if( var->promise != PLPGSQL_PROMISE_NONE )
+					{
+						Oid		typeId;
+						int32	typmod;
+						Datum	value;
+						bool	isnull;
+
+						plugin_funcs.eval_datum( estate, estate->datums[i], &typeId, &typmod, &value, &isnull );
+					}
+#endif
+
 					if( datumIsNull((PLpgSQL_datum *)var ))
 						val = "NULL";
 					else
@@ -337,34 +350,55 @@ plpgsql_send_vars(ErrorContextCallback *frame)
 
 					break;
 				}
-#if 0
-			FIXME: implement other types
-
+#if (PG_VERSION_NUM >= 110000) && !defined(INCLUDE_PACKAGE_SUPPORT)
 				case PLPGSQL_DTYPE_REC:
 				{
 					PLpgSQL_rec * rec = (PLpgSQL_rec *) estate->datums[i];
-					int		      att;
-					char        * typeName;
+					char		* name = rec->refname;
+					bool		  isArg;
+					TupleDesc	  tupdesc;
+					HeapTuple	  tuple;
+					int			  att;
 
-					if (rec->tupdesc != NULL)
+					if( rec->erh == NULL || ExpandedRecordIsEmpty( rec->erh ))
+						break;
+
+					isArg   = varIsArgument(estate, dbg_info->func, i, &name);
+					tupdesc = expanded_record_get_tupdesc( rec->erh );
+					tuple   = expanded_record_get_tuple( rec->erh );
+
+					for( att = 0; att < tupdesc->natts; ++att )
 					{
-						for( att = 0; att < rec->tupdesc->natts; ++att )
-						{
-							typeName = SPI_gettype( rec->tupdesc, att + 1 );
+						Form_pg_attribute	attr = TupleDescAttr( tupdesc, att );
+						char			  * val;
 
-							dbg_send( "o:%s.%s:%d:%d:%d:%d:%s\n",
-									  rec->refname, NameStr( rec->tupdesc->attrs[att]->attname ),
-									  0, rec->lineno, 0, rec->tupdesc->attrs[att]->attnotnull, typeName ? typeName : "" );
+						if( attr->attisdropped )
+							continue;
 
-							if( typeName )
-								pfree( typeName );
-						}
+						val = SPI_getvalue( tuple, tupdesc, att + 1 );
+
+						dbg_send( "%s.%s:%c:%d:%c:%c:%c:%u:%s",
+								  name,
+								  NameStr( attr->attname ),
+								  isArg ? 'A' : 'L',
+								  rec->lineno,
+								  dbg_info->symbols[i].duplicate_name ? 'f' : 't',
+								  rec->isconst ? 't':'f',
+								  attr->attnotnull ? 't':'f',
+								  attr->atttypid,
+								  val ? val : "NULL" );
+
+						if( val )
+							pfree( val );
 					}
+
 					break;
 				}
 #endif
 				case PLPGSQL_DTYPE_ROW:
+#if (PG_VERSION_NUM < 110000) || defined(INCLUDE_PACKAGE_SUPPORT)
 				case PLPGSQL_DTYPE_REC:
+#endif
 				case PLPGSQL_DTYPE_RECFIELD:
 #if (PG_VERSION_NUM < 140000)
 				case PLPGSQL_DTYPE_ARRAYELEM:
@@ -1499,6 +1533,9 @@ datumIsNull(PLpgSQL_datum *datum)
 {
 	switch (datum->dtype)
 	{
+#if (PG_VERSION_NUM >= 110000)
+		case PLPGSQL_DTYPE_PROMISE:
+#endif
 		case PLPGSQL_DTYPE_VAR:
 		{
 			PLpgSQL_var *var = (PLpgSQL_var *) datum;
